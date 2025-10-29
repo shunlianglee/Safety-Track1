@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8">
+  <title>調度中心 DASHBOARD｜MQTT 六區即時監控</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
+  <style>
+    html, body {
+      margin: 0; padding: 0;
+      background: #0b1020;
+      color: white;
+      font-family: Arial, sans-serif;
+      height: 100%;
+      display: flex; flex-direction: column; align-items: center;
+    }
+    h1 {
+      font-size: 60px; font-weight: bold;
+      color: #6aa2ff; margin: 20px 0 10px;
+      text-align: center;
+    }
+    .status-bar{
+      display:flex; gap:12px; align-items:center; margin-bottom:10px;
+      font-size:14px; color:#cbd6ff;
+    }
+    .dot{width:10px;height:10px;border-radius:50%;display:inline-block}
+    .dot.idle{background:#7f8db3}
+    .dot.ok{background:#2ecc71}
+    .dot.bad{background:#e74c3c}
+    .badge{padding:4px 8px; border-radius:999px; font-size:12px; background:#0f1530; border:1px solid #26325f}
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 20px;
+      width: 90vw;
+      max-width: 1200px;
+      flex-grow: 1;
+      padding-bottom: 30px;
+    }
+    .zone {
+      position: relative;
+      padding-top: 100%; /* 正方形比例 */
+      background-color: #2ecc71; /* 初始綠色 */
+      border-radius: 12px;
+      text-align: center;
+      font-size: 28px;
+      font-weight: bold;
+      transition: background-color 0.3s ease;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 8px 24px rgba(0,0,0,.25);
+    }
+    .zone > span {
+      position: absolute;
+      top: 50%; left: 50%;
+      transform: translate(-50%, -50%);
+    }
+    .alert { background-color: #e74c3c !important; }
+    .footer{
+      font-size:12px; color:#9fb0d1; margin:8px 0 16px;
+      text-align:center
+    }
+  </style>
+</head>
+<body>
+  <h1>安軌得勝調度中心</h1>
+
+  <div class="status-bar">
+    <span class="badge" id="brokerBadge">Broker: 初始化中…</span>
+    <span><span id="dot" class="dot idle"></span> <span id="state">尚未連線</span></span>
+    <span class="badge">提示：訊息=「1」警示、其它值復歸</span>
+  </div>
+
+  <div class="grid">
+    <div class="zone" id="zone-a"><span>A 區</span></div>
+    <div class="zone" id="zone-b"><span>B 區</span></div>
+    <div class="zone" id="zone-c"><span>C 區</span></div>
+    <div class="zone" id="zone-d"><span>D 區</span></div>
+    <div class="zone" id="zone-e"><span>E 區</span></div>
+    <div class="zone" id="zone-f"><span>F 區</span></div>
+  </div>
+
+  <div class="footer">GitHub Pages（HTTPS）環境已自動切換 WSS：wss://mqttgo.io:8084/mqtt</div>
+
+  <!-- 警示音效 -->
+  <audio id="alertSound" preload="auto">
+    <source src="https://actions.google.com/sounds/v1/alarms/alarm_clock.ogg" type="audio/ogg">
+    Your browser does not support the audio element.
+  </audio>
+
+  <script>
+    // ========= 1) Broker 端點：HTTPS 走 WSS，HTTP 走 WS =========
+    const WS_URL = (location.protocol === 'https:' ? 'wss://mqttgo.io:8084/mqtt'
+                                                   : 'ws://mqttgo.io:8000/mqtt');
+
+    // ========= 2) 區域與主題對應 =========
+    const zones = {
+      a: { topic: 'shunliang/persons', element: document.getElementById('zone-a') },
+      b: { topic: 'shunliang/b',       element: document.getElementById('zone-b') },
+      c: { topic: 'shunliang/c',       element: document.getElementById('zone-c') },
+      d: { topic: 'shunliang/d',       element: document.getElementById('zone-d') },
+      e: { topic: 'shunliang/e',       element: document.getElementById('zone-e') },
+      f: { topic: 'shunliang/f',       element: document.getElementById('zone-f') }
+    };
+
+    // ========= 3) 狀態顯示 =========
+    const badge = document.getElementById('brokerBadge');
+    const dotEl = document.getElementById('dot');
+    const stateEl = document.getElementById('state');
+    function setStatus(text, mode='idle'){
+      stateEl.textContent = text;
+      dotEl.className = 'dot ' + mode;
+    }
+    badge.textContent = 'Broker: ' + WS_URL;
+
+    // ========= 4) Discord Webhook（請盡快更換新網址，勿外流） =========
+    const DISCORD_WEBHOOK_URL = "https://discordapp.com/api/webhooks/1429293740278812724/CqNwaziwKvEDLx9WWp7USCs8y4CcVgQlZkUJ3oBzg1QFKF2FOjEGKQnowBrXSKW19G1k";
+
+    // ========= 5) 警示通知（桌面+Discord） =========
+    const alertSound = document.getElementById("alertSound");
+    // 避免同一區域重複觸發過於頻繁：每區 10 秒抑制
+    const throttleMs = 10_000;
+    const lastNotifyAt = { a:0, b:0, c:0, d:0, e:0, f:0 };
+
+    function notifyAll(zoneKey, zoneName) {
+      const now = Date.now();
+      if (now - lastNotifyAt[zoneKey] < throttleMs) return;
+      lastNotifyAt[zoneKey] = now;
+
+      // 桌面通知
+      if (Notification.permission === "granted") {
+        new Notification(`${zoneName} 異常警示`, {
+          body: `${zoneName} 偵測到異常入侵`,
+        });
+      }
+
+      // Discord 通知
+      const payload = { content: `🚨 **${zoneName} 偵測到異常入侵！** 請即刻處理。` };
+      fetch(DISCORD_WEBHOOK_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      }).catch(err => console.error("發送 Discord 通知失敗", err));
+    }
+
+    // ========= 6) 區塊更新邏輯 =========
+    function updateZone(zoneKey, status) {
+      const el = zones[zoneKey].element;
+      const zoneName = el.textContent.trim();
+      if (status === "1") {
+        if (!el.classList.contains('alert')) {
+          el.classList.add('alert');
+          // 音效播放（若瀏覽器需使用者互動，可能會被靜音；首次互動後即可）
+          alertSound.play().catch(()=>{});
+          notifyAll(zoneKey, zoneName);
+        }
+      } else {
+        el.classList.remove('alert');
+      }
+    }
+
+    // ========= 7) 啟動桌面通知請求 =========
+    if (Notification.permission !== "granted" && Notification.permission !== "denied") {
+      Notification.requestPermission().then(permission => {
+        console.log("通知權限：", permission);
+      });
+    }
+
+    // ========= 8) 連線 MQTT（含自動重連） =========
+    const clientId = 'dashboard_' + Math.random().toString(16).slice(2, 10);
+    const options = {
+      clientId,
+      clean: true,
+      keepalive: 60,
+      reconnectPeriod: 2000,   // 自動重連間隔 2s
+      connectTimeout: 10_000,  // 連線逾時 10s
+    };
+
+    const client = mqtt.connect(WS_URL, options);
+
+    client.on('connect', () => {
+      setStatus(`已連線（${clientId}）`, 'ok');
+      console.log('✅ MQTT 已連線：', WS_URL);
+      // 連線建立/重建時，訂閱所有區域主題
+      Object.values(zones).forEach(({ topic }) => {
+        client.subscribe(topic, { qos: 0 }, (err) => {
+          if (err) console.error('訂閱失敗：', topic, err);
+        });
+      });
+    });
+
+    client.on('reconnect', () => {
+      setStatus('重新連線中…', 'idle');
+      console.log('… 正在嘗試重新連線');
+    });
+
+    client.on('close', () => {
+      setStatus('連線關閉', 'bad');
+      console.log('❌ 連線關閉');
+    });
+
+    client.on('error', (err) => {
+      setStatus('錯誤：' + (err?.message || err), 'bad');
+      console.error('⚠️ 連線錯誤：', err);
+    });
+
+    client.on('message', (topic, message) => {
+      const msg = message.toString();
+      // 比對是哪一區的主題
+      Object.entries(zones).forEach(([key, { topic: zoneTopic }]) => {
+        if (topic === zoneTopic) updateZone(key, msg);
+      });
+    });
+  </script>
+</body>
+</html>
